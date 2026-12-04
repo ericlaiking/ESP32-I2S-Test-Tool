@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo ========================================================
-echo   ESP32 Full-Duplex I2S Tool v2.1.1 - EXE Builder
+echo   ESP32 Full-Duplex I2S Tool v2.1.2 - EXE Builder
 echo ========================================================
 
 python --version >nul 2>&1
@@ -27,7 +27,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [INFO] Building standalone EXE...
-.\venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --icon "assets\app_icon.ico" --name "ESP32_I2S_Tool_v2.1.1" --hidden-import "serial.tools.list_ports" --add-data "assets;assets" esp32_i2s_tool.py
+.\venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --icon "assets\app_icon.ico" --name "ESP32_I2S_Tool_v2.1.2" --hidden-import "serial.tools.list_ports" --add-data "assets;assets" esp32_i2s_tool.py
 if %errorlevel% neq 0 (
     echo [ERROR] Build failed!
     pause
@@ -37,6 +37,6 @@ if %errorlevel% neq 0 (
 echo.
 echo ========================================================
 echo   [SUCCESS] Executable created:
-echo   .\dist\ESP32_I2S_Tool_v2.1.1.exe
+echo   .\dist\ESP32_I2S_Tool_v2.1.2.exe
 echo ========================================================
 pause

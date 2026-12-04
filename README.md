@@ -96,9 +96,9 @@ A full-duplex multi-format I2S / PCM / TDM signal generator & zero-echo micropho
 ## 安裝與燒錄 / Quick Start
 
 ### 步驟 1：從 Releases 下載檔案
-前往 [**GitHub Releases (v2.1.1)**](https://github.com/ericlaiking/ESP32-I2S-Test-Tool/releases/latest) 下載兩個檔案即可：
+前往 [**GitHub Releases (v2.1.2)**](https://github.com/ericlaiking/ESP32-I2S-Test-Tool/releases/latest) 下載兩個檔案即可：
 - `esp32_i2s_generator.ino` — ESP32 / ESP32-S3 通用韌體
-- `ESP32_I2S_Tool_v2.1.1.exe` — Windows 單檔免安裝 PC 控制工具（首次開啟會自動產生 `config.json` 與 10 組預設 Presets）
+- `ESP32_I2S_Tool_v2.1.2.exe` — Windows 單檔免安裝 PC 控制工具（首次開啟會自動產生 `config.json` 與 10 組預設 Presets）
 
 ### 步驟 2：燒錄韌體（Arduino IDE 2.x）
 1. 安裝 [**Arduino IDE 2.x**](https://www.arduino.cc/en/software)，於 `File → Preferences → Additional boards manager URLs` 加入：
@@ -112,7 +112,7 @@ A full-duplex multi-format I2S / PCM / TDM signal generator & zero-echo micropho
 4. 選擇正確 `Port` 後點擊 **Upload**。
 
 ### 步驟 3：啟動 PC Tool
-- **Windows 免安裝版（推薦）**：雙擊 `ESP32_I2S_Tool_v2.1.1.exe` 即可使用。
+- **Windows 免安裝版（推薦）**：雙擊 `ESP32_I2S_Tool_v2.1.2.exe` 即可使用。
 - **從原始碼執行（Windows 一鍵腳本）**：安裝 Python 3.9+ 後雙擊 [run_tool.bat](run_tool.bat)（自動建 venv 與安裝 `pyserial`）。
 - **跨平台指令（Win / macOS / Linux）**：`pip install -r requirements.txt && python esp32_i2s_tool.py`（自行打包 EXE 可執行 [build_exe.bat](build_exe.bat)）。
 

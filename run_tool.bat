@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo ========================================================
-echo   ESP32 Full-Duplex I2S Tool v2.1.1 - Launcher
+echo   ESP32 Full-Duplex I2S Tool v2.1.2 - Launcher
 echo ========================================================
 
 :: 1. Check if Python is installed

@@ -1,5 +1,5 @@
 // ============================================================================
-// ESP32 / ESP32-S3 Full-Duplex I2S / PCM / TDM Signal & Mic Test Tool (v2.1.1)
+// ESP32 / ESP32-S3 Full-Duplex I2S / PCM / TDM Signal & Mic Test Tool (v2.1.2)
 // Uses modern ESP-IDF v5+ native I2S driver (driver/i2s_std.h & i2s_tdm.h)
 //
 // Independent Switch Architecture:
@@ -19,12 +19,13 @@
 
 #include "soc/soc_caps.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "driver/i2s_std.h"
 #if SOC_I2S_SUPPORTS_TDM
 #include "driver/i2s_tdm.h"
 #endif
 
-#define FW_VERSION "v2.1.1"
+#define FW_VERSION "v2.1.2"
 
 // Hardware maximum BCLK/SR ratio (total_slots * slot_bit_width):
 // - ESP32-S3/C3/C6 TDM: tx_half_sample_bits is 6-bit (max 64) -> max 128 BCLKs/frame (128FS)
@@ -219,6 +220,7 @@ static uint32_t g_frames_per_buf = 240;
 static volatile bool g_clk_running = false;   // Master I2S CLK ON/OFF ONLY
 static volatile bool g_pause_req = false;
 static volatile bool g_task_paused = true;
+static volatile bool g_rx_flush_req = false;
 static volatile RecState g_rec_state = REC_IDLE;
 static volatile bool g_wav_dumping = false;
 
@@ -228,11 +230,22 @@ static uint32_t g_act_sclk_hz = 0;
 static uint16_t g_act_mclk_mult = 256;
 static const char* g_act_clk_name = "PLL";
 
-static double g_phase_l = 0.0;
-static double g_phase_r = 0.0;
+// High-speed 32-bit DDS phase accumulators + 1024-pt float Sine LUT (hardware FPU)
+#define SINE_LUT_BITS 10
+#define SINE_LUT_SIZE (1U << SINE_LUT_BITS)
+static float    g_sine_lut[SINE_LUT_SIZE + 1];
+static uint32_t g_phase_l = 0;
+static uint32_t g_phase_r = 0;
 
-static uint8_t g_tx_buf[4096];
-static uint8_t g_rx_buf[4096];
+static uint8_t g_tx_buf[8192];
+static uint8_t g_rx_buf[8192];
+
+static void init_sine_lut() {
+    for (uint32_t i = 0; i <= SINE_LUT_SIZE; i++) {
+        g_sine_lut[i] = sinf(2.0f * (float)M_PI * (float)i / (float)SINE_LUT_SIZE);
+    }
+    g_sine_lut[SINE_LUT_SIZE] = g_sine_lut[0];
+}
 
 // ==================== Recording / Parrot Buffer ====================
 static int16_t* g_rec_buf = NULL;
@@ -250,8 +263,8 @@ static volatile bool g_evt_parrot_done = false;
 // ==================== Live RX Analyzer & 256-pt FFT ====================
 #define FFT_N 256
 
-static double   g_acc_sq_l = 0.0, g_acc_sq_r = 0.0;
-static double   g_acc_sum_l = 0.0, g_acc_sum_r = 0.0;
+static float    g_acc_sq_l = 0.0f, g_acc_sq_r = 0.0f;
+static float    g_acc_sum_l = 0.0f, g_acc_sum_r = 0.0f;
 static float    g_acc_pk_l = 0.0f, g_acc_pk_r = 0.0f;
 static uint32_t g_acc_count = 0;
 static uint32_t g_acc_hex_l = 0, g_acc_hex_r = 0;
@@ -419,11 +432,13 @@ static i2s_mclk_multiple_t select_mclk_multiple(uint32_t sr, uint32_t bclk_ratio
         }
     }
 
+    // Pass 1 (Preferred): bclk_div >= 4 (e.g. 256FS for 64FS, 512FS for 128FS) with MCLK <= 52 MHz.
+    // Higher MCLK/BCLK ratio minimizes BCLK/WS jitter and keeps ESP32 full-duplex RX oversampling stable.
     i2s_mclk_multiple_t best = I2S_MCLK_MULTIPLE_256;
     bool found = false;
     for (size_t i = 0; i < sizeof(kMults) / sizeof(kMults[0]); i++) {
         uint32_t m = (uint32_t)kMults[i];
-        if (m < bclk_ratio * 2 || (m % bclk_ratio) != 0) continue;
+        if (m < bclk_ratio * 4 || (m % bclk_ratio) != 0) continue;
         if ((m / bclk_ratio) > 60) continue;
         uint64_t mclk = (uint64_t)sr * m;
         if (mclk < 700000ULL || mclk > 52000000ULL) continue;
@@ -433,6 +448,17 @@ static i2s_mclk_multiple_t select_mclk_multiple(uint32_t sr, uint32_t bclk_ratio
     }
     if (found) return best;
 
+    // Pass 2: bclk_div >= 2 with MCLK <= 52 MHz (e.g. 192 kHz 128FS TDM -> 256FS)
+    for (size_t i = 0; i < sizeof(kMults) / sizeof(kMults[0]); i++) {
+        uint32_t m = (uint32_t)kMults[i];
+        if (m < bclk_ratio * 2 || (m % bclk_ratio) != 0) continue;
+        if ((m / bclk_ratio) > 60) continue;
+        uint64_t mclk = (uint64_t)sr * m;
+        if (mclk < 700000ULL || mclk > 52000000ULL) continue;
+        return kMults[i];
+    }
+
+    // Pass 3: relaxed integer divider fallback
     for (size_t i = 0; i < sizeof(kMults) / sizeof(kMults[0]); i++) {
         uint32_t m = (uint32_t)kMults[i];
         if (m < bclk_ratio || (m % bclk_ratio) != 0 || (m / bclk_ratio) > 63) continue;
@@ -458,8 +484,8 @@ static void resume_audio_task() {
 }
 
 static void reset_rx_accumulators() {
-    g_acc_sq_l = 0.0; g_acc_sq_r = 0.0;
-    g_acc_sum_l = 0.0; g_acc_sum_r = 0.0;
+    g_acc_sq_l = 0.0f; g_acc_sq_r = 0.0f;
+    g_acc_sum_l = 0.0f; g_acc_sum_r = 0.0f;
     g_acc_pk_l = 0.0f; g_acc_pk_r = 0.0f;
     g_acc_count = 0;
     g_acc_hex_l = 0; g_acc_hex_r = 0;
@@ -496,15 +522,21 @@ static esp_err_t i2s_try_init_with_clk(const I2SGenConfig& cfg, i2s_clock_src_t 
     i2s_teardown();
 
     uint32_t bytes_per_frame = (uint32_t)cfg.slots * (cfg.slot_bits / 8);
-    uint32_t frames = 2040 / bytes_per_frame;
+    // Keep each DMA descriptor <= 4080 bytes (hardware 12-bit DMA limit is 4092 bytes)
+    // and scale frames upward for >= 88.2 kHz to reduce interrupt & context-switch overhead.
+    uint32_t target_frames = (cfg.sample_rate >= 176400) ? 510 : ((cfg.sample_rate >= 88200) ? 480 : 240);
+    uint32_t max_desc_frames = 4080 / bytes_per_frame;
+    uint32_t max_buf_frames  = (uint32_t)sizeof(g_tx_buf) / bytes_per_frame;
+    uint32_t frames = target_frames;
+    if (frames > max_desc_frames) frames = max_desc_frames;
+    if (frames > max_buf_frames)  frames = max_buf_frames;
     frames = (frames / 3) * 3;
-    if (frames < 24)  frames = 24;
-    if (frames > 240) frames = 240;
+    if (frames < 24) frames = 24;
     while (frames * bytes_per_frame > sizeof(g_tx_buf) && frames > 6) frames -= 3;
     g_frames_per_buf = frames;
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_desc_num = 8;
     chan_cfg.dma_frame_num = g_frames_per_buf;
     chan_cfg.auto_clear = true;
 
@@ -622,6 +654,7 @@ static esp_err_t i2s_enable_channels_locked() {
     size_t loaded = 0;
     i2s_channel_preload_data(g_tx_chan, g_tx_buf, chunk_bytes, &loaded);
     i2s_channel_preload_data(g_tx_chan, g_tx_buf, chunk_bytes, &loaded);
+    i2s_channel_preload_data(g_tx_chan, g_tx_buf, chunk_bytes, &loaded);
 
     esp_err_t err = i2s_channel_enable(g_tx_chan);
     if (err != ESP_OK) return err;
@@ -697,8 +730,9 @@ static esp_err_t i2s_set_clk_running(bool en) {
         }
         if (!g_clk_running) {
             pause_audio_task();
-            g_phase_l = 0.0;
-            g_phase_r = 0.0;
+            g_phase_l = 0;
+            g_phase_r = 0;
+            g_rx_flush_req = true;
             reset_rx_accumulators();
             esp_err_t err = i2s_enable_channels_locked();
             if (err == ESP_OK) g_clk_running = true;
@@ -718,36 +752,55 @@ static esp_err_t i2s_set_clk_running(bool en) {
     return ESP_OK;
 }
 
-// ==================== Sample Packing / Unpacking ====================
-static inline double eval_wave(WaveType wave, double phase) {
+// ==================== Fast Single-Precision DDS & Packing ====================
+static inline float eval_wave_fast(WaveType wave, uint32_t phase) {
     switch (wave) {
-        case WAVE_SINE:     return sin(2.0 * M_PI * phase);
-        case WAVE_SQUARE:   return (phase < 0.5) ? 1.0 : -1.0;
-        case WAVE_TRIANGLE: return (phase < 0.25) ? (4.0 * phase) : ((phase < 0.75) ? (2.0 - 4.0 * phase) : (4.0 * phase - 4.0));
-        case WAVE_SAW:      return 2.0 * phase - 1.0;
-        default:            return 0.0;
+        case WAVE_SINE: {
+            const uint32_t shift = 32U - SINE_LUT_BITS;
+            const uint32_t idx   = phase >> shift;
+            const float    frac  = (float)(phase & ((1UL << shift) - 1UL)) * (1.0f / (float)(1UL << shift));
+            const float    a     = g_sine_lut[idx];
+            return a + frac * (g_sine_lut[idx + 1] - a);
+        }
+        case WAVE_SQUARE:
+            return (phase < 0x80000000UL) ? 1.0f : -1.0f;
+        case WAVE_TRIANGLE: {
+            const float p = (float)phase * (1.0f / 4294967296.0f);
+            return (p < 0.25f) ? (4.0f * p) : ((p < 0.75f) ? (2.0f - 4.0f * p) : (4.0f * p - 4.0f));
+        }
+        case WAVE_SAW:
+            return (float)phase * (2.0f / 4294967296.0f) - 1.0f;
+        default:
+            return 0.0f;
     }
 }
 
-static inline uint32_t encode_sample_to_slot(double norm_val, bool is_pattern, uint32_t pat,
-                                             uint8_t data_bits, uint8_t slot_bits, bool right_justified) {
-    uint32_t raw_u = 0;
-    if (is_pattern) {
-        uint32_t mask = (data_bits >= 32) ? 0xFFFFFFFFUL : ((1UL << data_bits) - 1UL);
-        raw_u = pat & mask;
-    } else {
-        if (norm_val > 1.0) norm_val = 1.0;
-        if (norm_val < -1.0) norm_val = -1.0;
-        switch (data_bits) {
-            case 8:  raw_u = (uint8_t)((int8_t)lround(norm_val * 127.0)); break;
-            case 16: raw_u = (uint16_t)((int16_t)lround(norm_val * 32767.0)); break;
-            case 24: raw_u = ((uint32_t)((int32_t)lround(norm_val * 8388607.0))) & 0x00FFFFFFUL; break;
-            default: raw_u = (uint32_t)((int32_t)llround(norm_val * 2147483647.0)); break;
-        }
+static inline float data_bits_max_float(uint8_t data_bits) {
+    switch (data_bits) {
+        case 8:  return 127.0f;
+        case 16: return 32767.0f;
+        case 24: return 8388607.0f;
+        default: return 2147483520.0f; // Largest float strictly < 2^31
     }
-    if (right_justified) return raw_u;
-    uint8_t shift = (slot_bits > data_bits) ? (slot_bits - data_bits) : 0;
+}
+
+static inline uint32_t quantize_to_slot(float scaled, uint8_t data_bits, uint8_t shift, float max_int) {
+    if (scaled > max_int) scaled = max_int;
+    else if (scaled < -max_int) scaled = -max_int;
+    int32_t q = (int32_t)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    uint32_t raw_u;
+    switch (data_bits) {
+        case 8:  raw_u = (uint8_t)(int8_t)q; break;
+        case 16: raw_u = (uint16_t)(int16_t)q; break;
+        case 24: raw_u = ((uint32_t)q) & 0x00FFFFFFUL; break;
+        default: raw_u = (uint32_t)q; break;
+    }
     return raw_u << shift;
+}
+
+static inline uint32_t encode_pattern_to_slot(uint32_t pat, uint8_t data_bits, uint8_t shift) {
+    uint32_t mask = (data_bits >= 32) ? 0xFFFFFFFFUL : ((1UL << data_bits) - 1UL);
+    return (pat & mask) << shift;
 }
 
 static inline void write_slot_bytes(uint8_t* dst, uint32_t slot_word, uint8_t slot_bits) {
@@ -779,36 +832,67 @@ static inline float decode_slot_to_norm(uint32_t slot_word, uint8_t data_bits, u
     }
 }
 
-// ==================== TX Fill & RX Processing ====================
+// ==================== TX Fill & RX Processing (Hardware Float Fast Path) ====================
 static void fill_tx_generator(uint32_t frames) {
     const uint32_t sr         = g_cfg.sample_rate;
     const uint8_t  slots      = g_cfg.slots;
     const uint8_t  slot_bits  = g_cfg.slot_bits;
     const uint8_t  data_bits  = g_cfg.data_bits;
     const bool     is_rj      = (g_cfg.fmt == FMT_RJ);
+    const uint8_t  shift      = is_rj ? 0 : ((slot_bits > data_bits) ? (slot_bits - data_bits) : 0);
     const WaveType wave       = g_cfg.wave;
-    const bool     is_pat     = (wave == WAVE_PATTERN);
-    const uint32_t pat        = g_cfg.pattern;
     const ChannelMode ch_mode = g_cfg.ch_mode;
-    const double   gain       = (wave == WAVE_ZERO) ? 0.0 : pow(10.0, (double)g_cfg.amp_db / 20.0);
-    const double   inc_l      = (double)g_cfg.freq_l / (double)sr;
-    const double   inc_r      = (double)((ch_mode == CH_DUAL || ch_mode == CH_ALL_SLOTS) ? g_cfg.freq_r : g_cfg.freq_l) / (double)sr;
     const uint8_t  slot_bytes = slot_bits / 8;
     uint8_t* ptr = g_tx_buf;
 
+    if (wave == WAVE_ZERO) {
+        memset(ptr, 0, (size_t)frames * (size_t)slots * (size_t)slot_bytes);
+        return;
+    }
+
+    const bool is_pat  = (wave == WAVE_PATTERN);
+    const bool is_dual = (ch_mode == CH_DUAL || ch_mode == CH_ALL_SLOTS);
+    const uint32_t pat_word = is_pat ? encode_pattern_to_slot(g_cfg.pattern, data_bits, shift) : 0;
+    const float max_int = data_bits_max_float(data_bits);
+    const float scale   = powf(10.0f, g_cfg.amp_db * 0.05f) * max_int;
+
+    const uint32_t inc_l = (uint32_t)llround(((double)g_cfg.freq_l / (double)sr) * 4294967296.0);
+    const uint32_t inc_r = is_dual ? (uint32_t)llround(((double)g_cfg.freq_r / (double)sr) * 4294967296.0) : inc_l;
+    uint32_t ph_l = g_phase_l;
+    uint32_t ph_r = g_phase_r;
+
     for (uint32_t f = 0; f < frames; f++) {
-        double val_l = 0.0, val_r = 0.0;
-        if (!is_pat && wave != WAVE_ZERO) {
-            val_l = eval_wave(wave, g_phase_l) * gain;
-            val_r = (ch_mode == CH_DUAL || ch_mode == CH_ALL_SLOTS) ? (eval_wave(wave, g_phase_r) * gain) : val_l;
-            g_phase_l += inc_l; if (g_phase_l >= 1.0) g_phase_l -= floor(g_phase_l);
-            g_phase_r += inc_r; if (g_phase_r >= 1.0) g_phase_r -= floor(g_phase_r);
+        uint32_t wl, wr;
+        if (is_pat) {
+            wl = pat_word;
+            wr = pat_word;
+        } else {
+            wl = quantize_to_slot(eval_wave_fast(wave, ph_l) * scale, data_bits, shift, max_int);
+            ph_l += inc_l;
+            if (is_dual) {
+                wr = quantize_to_slot(eval_wave_fast(wave, ph_r) * scale, data_bits, shift, max_int);
+                ph_r += inc_r;
+            } else {
+                wr = wl;
+            }
         }
-        uint32_t wl = encode_sample_to_slot(val_l, is_pat, pat, data_bits, slot_bits, is_rj);
-        uint32_t wr = encode_sample_to_slot(val_r, is_pat, pat, data_bits, slot_bits, is_rj);
-        for (uint8_t s = 0; s < slots; s++) {
-            uint32_t w = 0;
-            if (wave != WAVE_ZERO) {
+
+        if (slots == 2) {
+            uint32_t w0 = 0, w1 = 0;
+            switch (ch_mode) {
+                case CH_STEREO:    w0 = wl; w1 = wl; break;
+                case CH_LEFT:      w0 = wl; w1 = 0;  break;
+                case CH_RIGHT:     w0 = 0;  w1 = wr; break;
+                case CH_DUAL:
+                case CH_ALL_SLOTS: w0 = wl; w1 = wr; break;
+            }
+            write_slot_bytes(ptr, w0, slot_bits);
+            ptr += slot_bytes;
+            write_slot_bytes(ptr, w1, slot_bits);
+            ptr += slot_bytes;
+        } else {
+            for (uint8_t s = 0; s < slots; s++) {
+                uint32_t w = 0;
                 switch (ch_mode) {
                     case CH_STEREO:    w = (s == 0 || s == 1) ? wl : 0; break;
                     case CH_LEFT:      w = (s == 0) ? wl : 0; break;
@@ -816,11 +900,13 @@ static void fill_tx_generator(uint32_t frames) {
                     case CH_DUAL:      w = (s == 0) ? wl : (s == 1 ? wr : 0); break;
                     case CH_ALL_SLOTS: w = ((s & 1) == 0) ? wl : wr; break;
                 }
+                write_slot_bytes(ptr, w, slot_bits);
+                ptr += slot_bytes;
             }
-            write_slot_bytes(ptr, w, slot_bits);
-            ptr += slot_bytes;
         }
     }
+    g_phase_l = ph_l;
+    g_phase_r = is_dual ? ph_r : ph_l;
 }
 
 static void fill_tx_parrot_playback(uint32_t frames) {
@@ -828,25 +914,27 @@ static void fill_tx_parrot_playback(uint32_t frames) {
     const uint8_t slot_bits  = g_cfg.slot_bits;
     const uint8_t data_bits  = g_cfg.data_bits;
     const bool    is_rj      = (g_cfg.fmt == FMT_RJ);
+    const uint8_t shift      = is_rj ? 0 : ((slot_bits > data_bits) ? (slot_bits - data_bits) : 0);
     const uint8_t slot_bytes = slot_bits / 8;
-    const double  gain       = pow(10.0, (double)g_cfg.parrot_gain_db / 20.0);
+    const float   max_int    = data_bits_max_float(data_bits);
+    const float   scale      = (powf(10.0f, g_cfg.parrot_gain_db * 0.05f) / 32768.0f) * max_int;
     uint8_t* ptr = g_tx_buf;
     uint32_t total = g_rec_written_frames;
 
     for (uint32_t f = 0; f < frames; f++) {
-        double vl = 0.0, vr = 0.0;
+        float vl = 0.0f, vr = 0.0f;
         if (g_rec_buf != NULL && g_rec_play_idx < total) {
             if (g_rec_ch == 1) {
-                double s = ((double)g_rec_buf[g_rec_play_idx] / 32768.0) * gain;
+                float s = (float)g_rec_buf[g_rec_play_idx] * scale;
                 vl = s; vr = s;
             } else {
-                vl = ((double)g_rec_buf[g_rec_play_idx * 2] / 32768.0) * gain;
-                vr = ((double)g_rec_buf[g_rec_play_idx * 2 + 1] / 32768.0) * gain;
+                vl = (float)g_rec_buf[g_rec_play_idx * 2] * scale;
+                vr = (float)g_rec_buf[g_rec_play_idx * 2 + 1] * scale;
             }
             g_rec_play_idx = g_rec_play_idx + 1;
         }
-        uint32_t wl = encode_sample_to_slot(vl, false, 0, data_bits, slot_bits, is_rj);
-        uint32_t wr = encode_sample_to_slot(vr, false, 0, data_bits, slot_bits, is_rj);
+        uint32_t wl = quantize_to_slot(vl, data_bits, shift, max_int);
+        uint32_t wr = (g_rec_ch == 1) ? wl : quantize_to_slot(vr, data_bits, shift, max_int);
         for (uint8_t s = 0; s < slots; s++) {
             uint32_t w = (s == 0) ? wl : (s == 1 ? wr : 0);
             write_slot_bytes(ptr, w, slot_bits);
@@ -864,6 +952,7 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
     const uint8_t slot_bits  = g_cfg.slot_bits;
     const uint8_t data_bits  = g_cfg.data_bits;
     const bool    is_rj      = (g_cfg.fmt == FMT_RJ);
+    const uint8_t shift      = is_rj ? 0 : ((slot_bits > data_bits) ? (slot_bits - data_bits) : 0);
     const uint8_t slot_bytes = slot_bits / 8;
     const uint8_t sl_l       = (g_cfg.rx_slot_l < slots) ? g_cfg.rx_slot_l : 0;
     const uint8_t sl_r       = (g_cfg.rx_slot_r < slots) ? g_cfg.rx_slot_r : (slots > 1 ? 1 : 0);
@@ -871,7 +960,8 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
     const RecState rs        = g_rec_state;
     const bool recording     = (rs == REC_WAV || rs == REC_PARROT_CAPTURE) && (g_rec_buf != NULL);
     const bool meter_on      = g_cfg.rx_meter_en;
-    const double loop_gain   = build_loopback_tx ? pow(10.0, (double)g_cfg.loop_gain_db / 20.0) : 1.0;
+    const float max_int      = data_bits_max_float(data_bits);
+    const float loop_scale   = build_loopback_tx ? (powf(10.0f, g_cfg.loop_gain_db * 0.05f) * max_int) : max_int;
     const LoopChMode lch     = g_cfg.loop_ch;
 
     if (!recording && !meter_on && !build_loopback_tx) return;
@@ -899,10 +989,10 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
             if (al > g_acc_pk_l) g_acc_pk_l = al;
             if (ar > g_acc_pk_r) g_acc_pk_r = ar;
             if (al >= 0.995f || ar >= 0.995f) g_acc_clipped = true;
-            g_acc_sq_l += (double)fl * (double)fl;
-            g_acc_sq_r += (double)fr * (double)fr;
-            g_acc_sum_l += (double)fl;
-            g_acc_sum_r += (double)fr;
+            g_acc_sq_l += fl * fl;
+            g_acc_sq_r += fr * fr;
+            g_acc_sum_l += fl;
+            g_acc_sum_r += fr;
             g_acc_hex_l = raw_l;
             g_acc_hex_r = raw_r;
             g_acc_count++;
@@ -916,12 +1006,12 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
         }
 
         if (recording && g_rec_written_frames < g_rec_target_frames) {
-            int32_t il = lroundf(fl * 32767.0f);
+            int32_t il = (int32_t)(fl * 32767.0f);
             if (il > 32767) il = 32767; else if (il < -32768) il = -32768;
             if (g_rec_ch == 1) {
                 g_rec_buf[g_rec_written_frames] = (int16_t)il;
             } else {
-                int32_t ir = lroundf(fr * 32767.0f);
+                int32_t ir = (int32_t)(fr * 32767.0f);
                 if (ir > 32767) ir = 32767; else if (ir < -32768) ir = -32768;
                 g_rec_buf[g_rec_written_frames * 2]     = (int16_t)il;
                 g_rec_buf[g_rec_written_frames * 2 + 1] = (int16_t)ir;
@@ -930,10 +1020,10 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
         }
 
         if (build_loopback_tx) {
-            double out_l = (lch == LOOP_RIGHT ? fr : fl) * loop_gain;
-            double out_r = (lch == LOOP_LEFT  ? fl : fr) * loop_gain;
-            uint32_t wl = encode_sample_to_slot(out_l, false, 0, data_bits, slot_bits, is_rj);
-            uint32_t wr = encode_sample_to_slot(out_r, false, 0, data_bits, slot_bits, is_rj);
+            float out_l = (lch == LOOP_RIGHT ? fr : fl) * loop_scale;
+            float out_r = (lch == LOOP_LEFT  ? fl : fr) * loop_scale;
+            uint32_t wl = quantize_to_slot(out_l, data_bits, shift, max_int);
+            uint32_t wr = quantize_to_slot(out_r, data_bits, shift, max_int);
             for (uint8_t s = 0; s < slots; s++) {
                 uint32_t w = (s == 0) ? wl : (s == 1 ? wr : 0);
                 write_slot_bytes(tptr, w, slot_bits);
@@ -954,28 +1044,46 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
     }
 }
 
-// ==================== High-Priority Lockstep Audio Task ====================
+// ==================== Real-Time Audio Task (Core 0 Isolated, Anti-Starvation) ====================
 static void i2s_audio_task(void* param) {
+    bool rx_was_active = false;
+    uint8_t fast_spin_cnt = 0;
+
     while (true) {
         if (g_pause_req || !g_clk_running || g_tx_chan == NULL) {
             g_task_paused = true;
+            rx_was_active = false;
+            fast_spin_cnt = 0;
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
         g_task_paused = false;
 
+        const int64_t t_start = esp_timer_get_time();
         const uint32_t frames = g_frames_per_buf;
         const size_t chunk_bytes = (size_t)frames * (size_t)g_cfg.slots * (g_cfg.slot_bits / 8);
 
+        RecState rs = g_rec_state;
+        const bool need_rx = (g_rx_chan != NULL) &&
+                             (g_cfg.rx_meter_en || g_cfg.loopback_en || rs == REC_WAV || rs == REC_PARROT_CAPTURE);
+
         bool rx_ok = false;
-        if (g_rx_chan != NULL) {
+        if (need_rx) {
+            // Drain stale RX DMA buffers when transitioning from RX-idle -> RX-active
+            if (!rx_was_active || g_rx_flush_req) {
+                g_rx_flush_req = false;
+                size_t dummy = 0;
+                for (int d = 0; d < 4; d++) {
+                    if (i2s_channel_read(g_rx_chan, g_rx_buf, chunk_bytes, &dummy, 0) != ESP_OK) break;
+                }
+            }
             size_t bytes_read = 0;
             if (i2s_channel_read(g_rx_chan, g_rx_buf, chunk_bytes, &bytes_read, 100) == ESP_OK && bytes_read == chunk_bytes) {
                 rx_ok = true;
             }
         }
+        rx_was_active = need_rx;
 
-        RecState rs = g_rec_state;
         bool do_loopback = (rs == REC_IDLE) && g_cfg.loopback_en && rx_ok;
         if (rx_ok) {
             process_rx_buffer(frames, do_loopback);
@@ -990,14 +1098,27 @@ static void i2s_audio_task(void* param) {
         } else if (g_cfg.loopback_en) {
             if (!do_loopback) memset(g_tx_buf, 0, chunk_bytes);
         } else if (g_cfg.tx_tone_en) {
-            fill_tx_generator(frames);                  // Independent TX Tone Generator
+            fill_tx_generator(frames);                  // Fast DDS TX Tone Generator
         } else {
             memset(g_tx_buf, 0, chunk_bytes);           // I2S CLK Only -> clean silence on DOUT
         }
 
         size_t written = 0;
         esp_err_t werr = i2s_channel_write(g_tx_chan, g_tx_buf, chunk_bytes, &written, 100);
-        if (werr != ESP_OK && werr != ESP_ERR_TIMEOUT) vTaskDelay(pdMS_TO_TICKS(5));
+        if (werr != ESP_OK && werr != ESP_ERR_TIMEOUT) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            fast_spin_cnt = 0;
+        } else {
+            // Anti-starvation guard: if neither read nor write blocked, yield briefly so WDT/Serial never freeze
+            if ((esp_timer_get_time() - t_start) < 200) {
+                if (++fast_spin_cnt >= 8) {
+                    vTaskDelay(1);
+                    fast_spin_cnt = 0;
+                }
+            } else {
+                fast_spin_cnt = 0;
+            }
+        }
     }
 }
 
@@ -1078,14 +1199,14 @@ static void publish_rx_meter_if_due() {
     uint32_t cnt = g_acc_count;
     if (cnt == 0) return;
 
-    double sq_l = g_acc_sq_l, sq_r = g_acc_sq_r;
-    double sum_l = g_acc_sum_l, sum_r = g_acc_sum_r;
+    float sq_l = g_acc_sq_l, sq_r = g_acc_sq_r;
+    float sum_l = g_acc_sum_l, sum_r = g_acc_sum_r;
     float pk_l = g_acc_pk_l, pk_r = g_acc_pk_r;
     uint32_t hl = g_acc_hex_l, hr = g_acc_hex_r;
     uint16_t mask = g_acc_slot_mask;
     bool clip = g_acc_clipped;
 
-    g_acc_sq_l = 0.0; g_acc_sq_r = 0.0; g_acc_sum_l = 0.0; g_acc_sum_r = 0.0;
+    g_acc_sq_l = 0.0f; g_acc_sq_r = 0.0f; g_acc_sum_l = 0.0f; g_acc_sum_r = 0.0f;
     g_acc_pk_l = 0.0f; g_acc_pk_r = 0.0f; g_acc_count = 0; g_acc_slot_mask = 0; g_acc_clipped = false;
 
     if (g_fft_buf_ready) {
@@ -1095,11 +1216,12 @@ static void publish_rx_meter_if_due() {
         g_fft_buf_ready = false;
     }
 
+    const float inv_cnt = 1.0f / (float)cnt;
     Serial.printf(
         "RX_STAT RMS_L=%.1f PK_L=%.1f DC_L=%.4f FREQ_L=%.1f HEX_L=%08lX "
         "RMS_R=%.1f PK_R=%.1f DC_R=%.4f FREQ_R=%.1f HEX_R=%08lX CLIP=%d ACT_MASK=%04X\n",
-        lin_to_dbfs(sqrtf((float)(sq_l / (double)cnt))), lin_to_dbfs(pk_l), (float)(sum_l / (double)cnt), g_last_freq_l, (unsigned long)hl,
-        lin_to_dbfs(sqrtf((float)(sq_r / (double)cnt))), lin_to_dbfs(pk_r), (float)(sum_r / (double)cnt), g_last_freq_r, (unsigned long)hr,
+        lin_to_dbfs(sqrtf(sq_l * inv_cnt)), lin_to_dbfs(pk_l), sum_l * inv_cnt, g_last_freq_l, (unsigned long)hl,
+        lin_to_dbfs(sqrtf(sq_r * inv_cnt)), lin_to_dbfs(pk_r), sum_r * inv_cnt, g_last_freq_r, (unsigned long)hr,
         clip ? 1 : 0, (unsigned)mask
     );
 }
@@ -1176,6 +1298,7 @@ static bool start_recording_op(RecState target_st, uint32_t req_ms, uint8_t req_
     g_evt_rec_done = false;
     g_evt_parrot_play = false;
     g_evt_parrot_done = false;
+    g_rx_flush_req = true;
     g_rec_state = target_st;
     resume_audio_task();
 
@@ -1546,12 +1669,15 @@ void setup() {
     Serial.printf("Firmware Version: %s\n", FW_VERSION);
     print_version();
 
+    init_sine_lut();
+
     esp_err_t err = i2s_apply_hardware_config(g_cfg, false);
     if (err != ESP_OK) {
         Serial.printf("WARN Initial I2S init failed: 0x%X (%s)\n", (unsigned)err, esp_err_to_name(err));
     }
 
-    xTaskCreatePinnedToCore(i2s_audio_task, "i2s_audio_task", 4096, NULL, configMAX_PRIORITIES - 3, NULL, 1);
+    // Pin audio task to Core 0 (isolated from Arduino loopTask on Core 1) at moderate priority (5)
+    xTaskCreatePinnedToCore(i2s_audio_task, "i2s_audio_task", 4096, NULL, 5, NULL, 0);
     print_status();
 }
 

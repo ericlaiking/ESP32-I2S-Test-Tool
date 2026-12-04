@@ -21,7 +21,7 @@ except Exception:
 
 # ==================== Theme & Constants ====================
 APP_TITLE = "ESP32 Full-Duplex I2S / PCM / TDM Tool"
-GUI_VERSION = "v2.1.1"
+GUI_VERSION = "v2.1.2"
 
 BG_APP     = "#eef2f6"
 BG_CARD    = "#ffffff"
