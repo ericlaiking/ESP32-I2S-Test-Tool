@@ -21,7 +21,7 @@ except Exception:
 
 # ==================== Theme & Constants ====================
 APP_TITLE = "ESP32 Full-Duplex I2S / PCM / TDM Tool"
-GUI_VERSION = "v2.1.0"
+GUI_VERSION = "v2.1.1"
 
 BG_APP     = "#eef2f6"
 BG_CARD    = "#ffffff"
@@ -58,6 +58,7 @@ ALL_SAMPLE_RATES = [
     11025, 22050, 44100, 88200, 176400
 ]
 
+# Hardware-verified BCLK ratios (ESP32 STD max=64FS; ESP32-S3/C3/C6 TDM max=128FS due to 6-bit tx_half_sample_bits)
 BCLK_RATIO_PROFILES = [
     (16,   2,  8, False),
     (32,   2, 16, False),
@@ -66,12 +67,6 @@ BCLK_RATIO_PROFILES = [
     (80,   5, 16, True),
     (96,   4, 24, True),
     (128,  4, 32, True),
-    (160,  5, 32, True),
-    (192,  6, 32, True),
-    (256,  8, 32, True),
-    (320, 10, 32, True),
-    (384, 12, 32, True),
-    (512, 16, 32, True),
 ]
 
 MCLK_MULTIPLES = ["AUTO (0)", "128", "192", "256", "384", "512", "576", "768", "1024", "1152"]
@@ -218,6 +213,7 @@ class ESP32I2STool(tk.Tk):
         self.read_thread_running = False
         self.board_chip = "Unknown"
         self.board_tdm = True
+        self.board_max_fs = 128
         self.board_apll = True
         self.board_xtal = True
         self.board_psram = 0
@@ -270,7 +266,6 @@ class ESP32I2STool(tk.Tk):
         self.hw_bclk_act_var = tk.StringVar(value="--")
         self.hw_bclk_err_var = tk.StringVar(value="--")
         self.hw_mclk_act_var = tk.StringVar(value="--")
-        self.hw_clk_src_var  = tk.StringVar(value="--")
 
         # TX Tone Parameters
         self.wave_var = tk.StringVar(value=WAVE_CODE_TO_LABEL["SINE"])
@@ -1032,16 +1027,22 @@ class ESP32I2STool(tk.Tk):
         sr = self.get_current_sr()
         cur_slots = int(self.slots_var.get() or 2)
         cur_sb = int(self.slot_bits_var.get() or 32)
-        cur_ratio = cur_slots * cur_sb
 
+        # Restrict allowed Slots to hardware limit: slots * slot_bits <= board_max_fs
         if self.board_tdm:
-            self.slots_cb["values"] = ["2", "4", "5", "6", "8", "10", "12", "16"]
+            valid_slots = [s for s in (2, 4, 5, 6, 8, 10, 12, 16) if s * cur_sb <= self.board_max_fs]
+            if not valid_slots:
+                valid_slots = [2]
+            self.slots_cb["values"] = [str(s) for s in valid_slots]
+            if cur_slots not in valid_slots:
+                cur_slots = valid_slots[-1]
+                self.slots_var.set(str(cur_slots))
         else:
             self.slots_cb["values"] = ["2"]
             if cur_slots > 2:
                 cur_slots = 2
                 self.slots_var.set("2")
-                cur_ratio = cur_slots * cur_sb
+        cur_ratio = cur_slots * cur_sb
 
         slot_vals = [str(i) for i in range(cur_slots)]
         self.rx_slot_l_cb["values"] = slot_vals
@@ -1055,7 +1056,7 @@ class ESP32I2STool(tk.Tk):
         self._bclk_options_map.clear()
         matched = None
         for ratio, def_slots, def_sb, req_tdm in BCLK_RATIO_PROFILES:
-            if req_tdm and not self.board_tdm:
+            if (req_tdm and not self.board_tdm) or ratio > self.board_max_fs:
                 continue
             bclk_hz = sr * ratio
             if bclk_hz > 40_000_000:
@@ -1084,7 +1085,7 @@ class ESP32I2STool(tk.Tk):
         freq_map = {}
         for sr in [48000, 16000, 8000, 32000, 24000, 96000, 192000]:
             for ratio, slots, sb, req_tdm in BCLK_RATIO_PROFILES:
-                if req_tdm and not self.board_tdm:
+                if (req_tdm and not self.board_tdm) or ratio > self.board_max_fs:
                     continue
                 bclk = sr * ratio
                 if bclk <= 40_000_000 and bclk not in freq_map:
@@ -1300,8 +1301,19 @@ class ESP32I2STool(tk.Tk):
         p = self.config_data.get("presets", {}).get(name)
         if not p:
             return
-        if p.get("slots", 2) > 2 and not self.board_tdm:
-            messagebox.showwarning("TDM Required", f"Preset '{name}' requires TDM ({p['slots']} slots), unsupported by {self.board_chip}.")
+        req_slots = int(p.get("slots", 2))
+        req_sb = int(p.get("slot_bits", 32))
+        req_fs = req_slots * req_sb
+        if req_slots > 2 and not self.board_tdm:
+            messagebox.showwarning("TDM Required", f"Preset '{name}' 需要 TDM ({req_slots} slots)，{self.board_chip} 不支援。")
+            return
+        if req_fs > self.board_max_fs:
+            messagebox.showwarning(
+                "硬體 BCLK 上限限制",
+                f"Preset '{name}' 需要 {req_fs}FS ({req_slots}×{req_sb}b)，\n"
+                f"超過 {self.board_chip} I2S/TDM 硬體上限 ({self.board_max_fs}FS)！\n"
+                f"（ESP32-S3 硬體 tx_half_sample_bits 暫存器最大為 128FS）"
+            )
             return
         self._suppress_auto = True
         self.fmt_var.set(FMT_CODE_TO_LABEL.get(p.get("fmt", "I2S"), FMT_CODE_TO_LABEL["I2S"]))
@@ -1724,6 +1736,14 @@ class ESP32I2STool(tk.Tk):
         if line.startswith("ERR "):
             self.log(f"RX ! {line}")
             self.set_footer(f"❌ {line}")
+            if "MAX_FS_EXCEEDED" in line or "I2S_INIT_FAILED" in line:
+                messagebox.showwarning(
+                    "硬體不支援此設定",
+                    f"ESP32 回報設定失敗：\n{line[4:]}\n\n"
+                    f"目前晶片 ({self.board_chip}) I2S/TDM 硬體上限為 {self.board_max_fs}FS。\n"
+                    f"已自動維持原本可運作的設定。"
+                )
+                self.send_cmd("STATUS")
             if "REC" in line or "WAV" in line or "CLK_IS_OFF" in line:
                 self.rec_status_var.set(line)
             return
@@ -1735,13 +1755,14 @@ class ESP32I2STool(tk.Tk):
         kv = self.parse_kv(line)
         self.board_chip = kv.get("CHIP", "ESP32")
         self.board_tdm  = (kv.get("TDM", "0") == "1")
+        self.board_max_fs = int(kv.get("MAX_FS", "128" if self.board_tdm else "64"))
         self.board_apll = (kv.get("APLL", "0") == "1")
         self.board_xtal = (kv.get("XTAL", "0") == "1")
         self.board_psram = int(kv.get("PSRAM", "0"))
 
         self.conn_badge_var.set(f"● Connected ({fw_ver})")
         self.lbl_conn_badge.config(fg="#4ade80")
-        tdm_txt = "TDM 16~512FS" if self.board_tdm else "STD 16~64FS"
+        tdm_txt = f"TDM 16~{self.board_max_fs}FS" if self.board_tdm else f"STD 16~{self.board_max_fs}FS"
         ps_txt = f" | {self.board_psram // (1024*1024)}MB PSRAM" if self.board_psram > 0 else ""
         self.board_pill_var.set(f"{self.board_chip} | {tdm_txt}{ps_txt}")
 

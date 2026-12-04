@@ -1,6 +1,5 @@
 {
   "last_port": "",
-  "auto_apply": true,
   "presets": {
     "STD I2S | 48kHz | 64FS (3.072 MHz)": {
       "fmt": "I2S",
@@ -110,10 +109,28 @@
       "ch_mode": "STEREO",
       "pattern": "55AA"
     },
-    "PCM-A | 48kHz | 256FS (12.288 MHz) [TDM/S3]": {
+    "PCM-A | 8kHz | 128FS (1.024 MHz) [TDM/S3]": {
+      "fmt": "PCM_A",
+      "sr": 8000,
+      "slots": 4,
+      "slot_bits": 32,
+      "data_bits": 16,
+      "mclk_en": false,
+      "mclk_mult": 0,
+      "clk_src": "AUTO",
+      "bclk_inv": false,
+      "ws_inv": false,
+      "wave": "SINE",
+      "freq_l": 1000,
+      "freq_r": 2000,
+      "amp_db": -6.0,
+      "ch_mode": "STEREO",
+      "pattern": "55AA"
+    },
+    "PCM-A | 48kHz | 128FS (6.144 MHz) [TDM/S3]": {
       "fmt": "PCM_A",
       "sr": 48000,
-      "slots": 8,
+      "slots": 4,
       "slot_bits": 32,
       "data_bits": 24,
       "mclk_en": false,

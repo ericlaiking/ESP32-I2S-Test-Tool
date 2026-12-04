@@ -1,5 +1,5 @@
 // ============================================================================
-// ESP32 / ESP32-S3 Full-Duplex I2S / PCM / TDM Signal & Mic Test Tool (v2.1.0)
+// ESP32 / ESP32-S3 Full-Duplex I2S / PCM / TDM Signal & Mic Test Tool (v2.1.1)
 // Uses modern ESP-IDF v5+ native I2S driver (driver/i2s_std.h & i2s_tdm.h)
 //
 // Independent Switch Architecture:
@@ -24,7 +24,16 @@
 #include "driver/i2s_tdm.h"
 #endif
 
-#define FW_VERSION "v2.1.0"
+#define FW_VERSION "v2.1.1"
+
+// Hardware maximum BCLK/SR ratio (total_slots * slot_bit_width):
+// - ESP32-S3/C3/C6 TDM: tx_half_sample_bits is 6-bit (max 64) -> max 128 BCLKs/frame (128FS)
+// - ESP32 Classic STD : 2 slots * max 32-bit -> max 64 BCLKs/frame (64FS)
+#if SOC_I2S_SUPPORTS_TDM
+  #define MAX_BCLK_RATIO 128
+#else
+  #define MAX_BCLK_RATIO 64
+#endif
 
 // ==================== Chip-Specific Defaults ====================
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -834,7 +843,7 @@ static void fill_tx_parrot_playback(uint32_t frames) {
                 vl = ((double)g_rec_buf[g_rec_play_idx * 2] / 32768.0) * gain;
                 vr = ((double)g_rec_buf[g_rec_play_idx * 2 + 1] / 32768.0) * gain;
             }
-            g_rec_play_idx++;
+            g_rec_play_idx = g_rec_play_idx + 1;
         }
         uint32_t wl = encode_sample_to_slot(vl, false, 0, data_bits, slot_bits, is_rj);
         uint32_t wr = encode_sample_to_slot(vr, false, 0, data_bits, slot_bits, is_rj);
@@ -901,7 +910,7 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
             if (!g_fft_buf_ready && g_fft_fill_idx < FFT_N) {
                 g_fft_cap_l[g_fft_fill_idx] = fl;
                 g_fft_cap_r[g_fft_fill_idx] = fr;
-                g_fft_fill_idx++;
+                g_fft_fill_idx = g_fft_fill_idx + 1;
                 if (g_fft_fill_idx >= FFT_N) g_fft_buf_ready = true;
             }
         }
@@ -917,7 +926,7 @@ static void process_rx_buffer(uint32_t frames, bool build_loopback_tx) {
                 g_rec_buf[g_rec_written_frames * 2]     = (int16_t)il;
                 g_rec_buf[g_rec_written_frames * 2 + 1] = (int16_t)ir;
             }
-            g_rec_written_frames++;
+            g_rec_written_frames = g_rec_written_frames + 1;
         }
 
         if (build_loopback_tx) {
@@ -1225,9 +1234,9 @@ static void handle_wav_dump() {
 // ==================== Status & Protocol ====================
 static void print_version() {
     size_t psram_sz = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-    Serial.printf("ACK V %s CHIP=%s TDM=%d APLL=%d XTAL=%d PSRAM=%lu FULL_DUPLEX=1\n",
-                  FW_VERSION, CHIP_NAME, (int)SOC_I2S_SUPPORTS_TDM, (int)SOC_I2S_SUPPORTS_APLL,
-                  (int)SOC_I2S_SUPPORTS_XTAL, (unsigned long)psram_sz);
+    Serial.printf("ACK V %s CHIP=%s TDM=%d MAX_FS=%u APLL=%d XTAL=%d PSRAM=%lu FULL_DUPLEX=1\n",
+                  FW_VERSION, CHIP_NAME, (int)SOC_I2S_SUPPORTS_TDM, (unsigned)MAX_BCLK_RATIO,
+                  (int)SOC_I2S_SUPPORTS_APLL, (int)SOC_I2S_SUPPORTS_XTAL, (unsigned long)psram_sz);
 }
 
 static void print_status() {
@@ -1292,7 +1301,7 @@ static void print_status() {
 }
 
 static void print_help() {
-    Serial.println("=== ESP32 Full-Duplex I2S Tool (v2.1.0 Independent Switches) ===");
+    Serial.printf("=== ESP32 Full-Duplex I2S Tool (%s Independent Switches) ===\n", FW_VERSION);
     Serial.println("  CLK 1|0            - Master I2S Bus Clock ON/OFF ONLY (BCLK/WS/MCLK)");
     Serial.println("  TX_TONE 1|0        - Independent TX Tone Generator ON/OFF");
     Serial.println("  RX_METER 1|0       - Independent RX Live Meter (5 Hz) ON/OFF");
@@ -1419,9 +1428,19 @@ static void handle_cfg_command(const String& args) {
     if (next.rx_slot_r >= next.slots) next.rx_slot_r = (next.slots > 1) ? 1 : 0;
     if (next.pin_din < 0) next.loopback_en = false;
 
+    uint32_t next_ratio = (uint32_t)next.slots * (uint32_t)next.slot_bits;
+    if (next_ratio > MAX_BCLK_RATIO) {
+        Serial.printf("ERR MAX_FS_EXCEEDED (%s hardware max is %uFS, requested %luFS = %u*%ub)\n",
+                      CHIP_NAME, (unsigned)MAX_BCLK_RATIO, (unsigned long)next_ratio,
+                      (unsigned)next.slots, (unsigned)next.slot_bits);
+        print_status();
+        return;
+    }
+
 #if CONFIG_IDF_TARGET_ESP32
     if (next.mclk_en && next.pin_mclk >= 0 && next.pin_mclk != 0 && next.pin_mclk != 1 && next.pin_mclk != 3) {
         Serial.printf("ERR ESP32_MCLK_PIN_INVALID (only GPIO 0 supported, got %d)\n", next.pin_mclk);
+        print_status();
         return;
     }
 #endif
@@ -1431,6 +1450,7 @@ static void handle_cfg_command(const String& args) {
         if (err != ESP_OK) {
             Serial.printf("ERR I2S_INIT_FAILED 0x%X (%s)\n", (unsigned)err, esp_err_to_name(err));
             i2s_apply_hardware_config(g_cfg, true);
+            print_status();
             return;
         }
     }
