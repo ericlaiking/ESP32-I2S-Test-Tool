@@ -352,25 +352,100 @@ class ESP32I2STool(tk.Tk):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), rel_path)
 
     # ==================== Config ====================
+    DEFAULT_PRESETS = {
+        "STD I2S | 48kHz | 64FS (3.072 MHz)": {
+            "fmt": "I2S", "sr": 48000, "slots": 2, "slot_bits": 32, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "STD I2S | 48kHz | 32FS (1.536 MHz)": {
+            "fmt": "I2S", "sr": 48000, "slots": 2, "slot_bits": 16, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "STD I2S | 48kHz | 48FS 24-bit (2.304 MHz)": {
+            "fmt": "I2S", "sr": 48000, "slots": 2, "slot_bits": 24, "data_bits": 24,
+            "mclk_en": False, "mclk_mult": 384, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "PCM-A | 16kHz | 64FS (1.024 MHz)": {
+            "fmt": "PCM_A", "sr": 16000, "slots": 2, "slot_bits": 32, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "PCM-A | 8kHz | 32FS (256 kHz)": {
+            "fmt": "PCM_A", "sr": 8000, "slots": 2, "slot_bits": 16, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "PCM-A | 16kHz | 128FS (2.048 MHz) [TDM/S3]": {
+            "fmt": "PCM_A", "sr": 16000, "slots": 8, "slot_bits": 16, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "PCM-A | 8kHz | 128FS (1.024 MHz) [TDM/S3]": {
+            "fmt": "PCM_A", "sr": 8000, "slots": 4, "slot_bits": 32, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "PCM-A | 48kHz | 128FS (6.144 MHz) [TDM/S3]": {
+            "fmt": "PCM_A", "sr": 48000, "slots": 4, "slot_bits": 32, "data_bits": 24,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "Left-Justified | 48kHz | 64FS (3.072 MHz)": {
+            "fmt": "LJ", "sr": 48000, "slots": 2, "slot_bits": 32, "data_bits": 24,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "SINE",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+        "Right-Justified | 48kHz | 64FS 16-in-32": {
+            "fmt": "RJ", "sr": 48000, "slots": 2, "slot_bits": 32, "data_bits": 16,
+            "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
+            "bclk_inv": False, "ws_inv": False, "wave": "PATTERN",
+            "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
+            "ch_mode": "STEREO", "pattern": "55AA",
+        },
+    }
+
     def load_config(self):
         base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
         self.config_path = os.path.join(base_dir, "config.json")
-        if os.path.exists(self.config_path):
+        created_new = not os.path.exists(self.config_path)
+        if not created_new:
             try:
                 with open(self.config_path, "r", encoding="utf-8") as f:
                     self.config_data = json.load(f)
             except Exception:
                 self.config_data = {}
-        if "presets" not in self.config_data:
-            self.config_data["presets"] = {
-                "STD I2S | 48kHz | 64FS (3.072 MHz)": {
-                    "fmt": "I2S", "sr": 48000, "slots": 2, "slot_bits": 32, "data_bits": 16,
-                    "mclk_en": False, "mclk_mult": 0, "clk_src": "AUTO",
-                    "bclk_inv": False, "ws_inv": False, "wave": "SINE",
-                    "freq_l": 1000, "freq_r": 2000, "amp_db": -6.0,
-                    "ch_mode": "STEREO", "pattern": "55AA"
-                }
-            }
+                created_new = True
+        if "presets" not in self.config_data or not self.config_data["presets"]:
+            self.config_data["presets"] = {k: dict(v) for k, v in self.DEFAULT_PRESETS.items()}
+            created_new = True
+        if created_new:
+            self.config_data.setdefault("last_port", "")
+            try:
+                with open(self.config_path, "w", encoding="utf-8") as f:
+                    json.dump(self.config_data, f, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
 
     def save_config(self):
         self.config_data["last_port"] = self.port_var.get()

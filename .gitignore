@@ -17,7 +17,8 @@ dist/
 # Reference projects (external)
 ref/
 
-# Recorded audio & log files
+# User runtime config & recorded audio/log files
+config.json
 *.wav
 *.log
 

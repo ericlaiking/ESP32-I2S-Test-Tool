@@ -34,8 +34,6 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-copy /Y config.json dist\config.json >nul
-
 echo.
 echo ========================================================
 echo   [SUCCESS] Executable created:
