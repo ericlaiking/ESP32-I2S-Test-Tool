@@ -207,6 +207,12 @@ class ESP32I2STool(tk.Tk):
         self.geometry("1180x780")
         self.minsize(1020, 660)
         self.configure(bg=BG_APP)
+        try:
+            ico_path = self.get_resource_path(os.path.join("assets", "app_icon.ico"))
+            if os.path.exists(ico_path):
+                self.iconbitmap(ico_path)
+        except Exception:
+            pass
 
         # Serial & Board State
         self.ser = None

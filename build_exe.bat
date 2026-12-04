@@ -27,7 +27,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [INFO] Building standalone EXE...
-.\venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --name "ESP32_I2S_Tool_v2.1.1" --hidden-import "serial.tools.list_ports" --add-data "assets;assets" esp32_i2s_tool.py
+.\venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --windowed --icon "assets\app_icon.ico" --name "ESP32_I2S_Tool_v2.1.1" --hidden-import "serial.tools.list_ports" --add-data "assets;assets" esp32_i2s_tool.py
 if %errorlevel% neq 0 (
     echo [ERROR] Build failed!
     pause
